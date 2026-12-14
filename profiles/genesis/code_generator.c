@@ -2133,6 +2133,18 @@ static void emit_rts_epilogue(FILE *f, const GenesisRom *rom, const M68KInstr *i
     fprintf(f, "  return;\n");
 }
 
+/* MOVE SR/CCR through -(SP) or (SP)+ moves A7 by one word. Count it in
+ * _sp_popped like MOVE does, so it balances the RTR CCR-word pop. */
+static void emit_sr_word_stack_delta(FILE *f, const M68KInstr *instr, int has_sp_adjust)
+{
+    if (!has_sp_adjust || s_module)
+        return;
+    if (instr->src_ea == ((EA_An_PRE << 3) | 7))
+        fprintf(f, "  _sp_popped -= 2; /* SR/CCR word -(SP) */\n");
+    else if (instr->src_ea == ((EA_An_POST << 3) | 7))
+        fprintf(f, "  _sp_popped += 2; /* SR/CCR word (SP)+ */\n");
+}
+
 static void emit_instr(FILE *f, const GenesisRom *rom,
                         const M68KInstr *instr,
                         const AddrSet *instrs,
@@ -2305,12 +2317,16 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
             fprintf(f, "    uint16_t _trap_sr = g_cpu.SR;\n");
             fprintf(f, "    g_cpu.A[7] -= 4; m68k_write32(g_cpu.A[7], 0x%06Xu); /* push PC */\n",
                     instr->addr + instr->byte_length);
+            fprintf(f, "    uint32_t _trap_pc_sp = g_cpu.A[7];\n");
             fprintf(f, "    g_cpu.A[7] -= 2; m68k_write16(g_cpu.A[7], _trap_sr); /* push SR */\n");
             fprintf(f, "    g_cpu.SR = (uint16_t)((_trap_sr | 0x2000u) & 0x7FFFu); /* S=1, T=0 */\n");
             fprintf(f, "    int _saved_split_sp_popped = g_split_sp_popped; g_split_sp_popped = 0;\n");
             fprintf(f, "    recomp_call_func(%s%06X);\n", s_fn, handler);
             fprintf(f, "    g_split_sp_popped = _saved_split_sp_popped;\n");
             fprintf(f, "    if (g_rte_pending) --g_rte_pending; /* consume the handler's RTE */\n");
+            /* A handler that ends in RTR pops the SR word and returns like
+             * RTS, leaving the PC slot for its caller, as after a JSR. */
+            fprintf(f, "    else if (g_cpu.A[7] == _trap_pc_sp) g_cpu.A[7] += 4; /* RTR: pop PC */\n");
             fprintf(f, "  }\n");
         } else {
             emit_cycle_accounting(f, "  ", estimate_cycles(instr));
@@ -2338,6 +2354,8 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
         /* RTR pops the CCR (low byte of the pushed word), then the PC. */
         fprintf(f, "  { uint16_t _ccrw = (uint16_t)m68k_read16(g_cpu.A[7]); g_cpu.A[7] += 2;\n");
         fprintf(f, "    g_cpu.SR = (uint16_t)((g_cpu.SR & 0xFF00u) | (_ccrw & 0x00FFu)); }\n");
+        if (*has_sp_adjust && !s_module)
+            fprintf(f, "  _sp_popped += 2; /* RTR CCR word */\n");
         if (s_module) {
             fprintf(f, "  g_cpu.PC = m68k_read32(g_cpu.A[7]); g_cpu.A[7] += 4;\n");
             emit_cycle_accounting(f, "  ", estimate_cycles(instr));
@@ -3942,6 +3960,7 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
         } else {
             emit_ea_store(f, instr, instr->src_ea, M68K_SIZE_W, &er, "g_cpu.SR");
         }
+        emit_sr_word_stack_delta(f, instr, *has_sp_adjust);
         break;
     }
 
@@ -3961,6 +3980,7 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
             emit_ea_store(f, instr, instr->src_ea, M68K_SIZE_W, &er,
                           "(uint16_t)(g_cpu.SR & 0x001Fu)");
         }
+        emit_sr_word_stack_delta(f, instr, *has_sp_adjust);
         break;
     }
 
