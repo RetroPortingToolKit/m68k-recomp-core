@@ -2115,6 +2115,24 @@ static void emit_mem_shift(FILE *f, const M68KInstr *instr,
 
 static unsigned step_operand_cost(unsigned ea,bool is_long);
 
+/* Cartridge-mode subroutine return, shared by RTS and RTR: stack-skip
+ * propagation, cycle accounting for `instr`, return. The caller's JSR/BSR
+ * pops the return slot. */
+static void emit_rts_epilogue(FILE *f, const GenesisRom *rom, const M68KInstr *instr,
+                              int has_sp_adjust, uint32_t func_addr)
+{
+    if (has_sp_adjust
+            && (s_func_explicit_sp_skip
+                || m68k_return_capture_has_capturing_exit(rom, func_addr))) {
+        fprintf(f, "  if (_sp_popped >= 4) { g_rte_pending = _sp_popped / 4; _sp_popped = 0; }\n");
+        fprintf(f, "  else if (g_split_sp_popped >= 4) { g_rte_pending = g_split_sp_popped / 4; g_split_sp_popped = 0; }\n");
+    } else {
+        fprintf(f, "  if (g_split_sp_popped >= 4) { g_rte_pending = g_split_sp_popped / 4; g_split_sp_popped = 0; }\n");
+    }
+    emit_cycle_accounting(f, "  ", estimate_cycles(instr));
+    fprintf(f, "  return;\n");
+}
+
 static void emit_instr(FILE *f, const GenesisRom *rom,
                         const M68KInstr *instr,
                         const AddrSet *instrs,
@@ -2190,16 +2208,7 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
             *skip_until_label = true;
             break;
         }
-        if (*has_sp_adjust
-                && (s_func_explicit_sp_skip
-                    || m68k_return_capture_has_capturing_exit(rom, func_addr))) {
-            fprintf(f, "  if (_sp_popped >= 4) { g_rte_pending = _sp_popped / 4; _sp_popped = 0; }\n");
-            fprintf(f, "  else if (g_split_sp_popped >= 4) { g_rte_pending = g_split_sp_popped / 4; g_split_sp_popped = 0; }\n");
-        } else {
-            fprintf(f, "  if (g_split_sp_popped >= 4) { g_rte_pending = g_split_sp_popped / 4; g_split_sp_popped = 0; }\n");
-        }
-        emit_cycle_accounting(f, "  ", estimate_cycles(instr));
-        fprintf(f, "  return;\n");
+        emit_rts_epilogue(f, rom, instr, *has_sp_adjust, func_addr);
         *skip_until_label = true;
         break;
 
@@ -2326,17 +2335,21 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
 
     /* ------------------------------------------------------------------ */
     case MN_RTR:
-        /* Pop CCR (low byte of pushed word) then PC, like RTE but only
-         * the user-visible CCR bits get restored. Mirrors the RTE
-         * propagation idiom so unwind reaches the original caller. */
+        /* RTR pops the CCR (low byte of the pushed word), then the PC. */
         fprintf(f, "  { uint16_t _ccrw = (uint16_t)m68k_read16(g_cpu.A[7]); g_cpu.A[7] += 2;\n");
         fprintf(f, "    g_cpu.SR = (uint16_t)((g_cpu.SR & 0xFF00u) | (_ccrw & 0x00FFu)); }\n");
-        fprintf(f, "  g_cpu.PC = m68k_read32(g_cpu.A[7]); g_cpu.A[7] += 4;\n");
-        emit_cycle_accounting(f, "  ", estimate_cycles(instr));
-        if (s_module)
+        if (s_module) {
+            fprintf(f, "  g_cpu.PC = m68k_read32(g_cpu.A[7]); g_cpu.A[7] += 4;\n");
+            emit_cycle_accounting(f, "  ", estimate_cycles(instr));
             fprintf(f, "  GEN_MODULE_RESUME(); return; /* RTR */\n");
-        else
-        fprintf(f, "  g_rte_pending = 1; return; /* RTR */\n");
+            *skip_until_label = true;
+            break;
+        }
+        /* Cartridge mode: after the CCR pop, RTR returns to the caller
+         * exactly as RTS does (`move.w sr,-(sp)` ... `rtr`). The caller's
+         * JSR/BSR pops the PC; g_rte_pending would make the caller return
+         * as well, skipping the rest of its body. */
+        emit_rts_epilogue(f, rom, instr, *has_sp_adjust, func_addr);
         *skip_until_label = true;
         break;
 
