@@ -3979,16 +3979,48 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
 
     /* ------------------------------------------------------------------ */
     case MN_NEGX: {
-        /* NEGX: result = 0 - ea - X */
+        /* NEGX: result = 0 - ea - X. The subtrahend is ea + X at 64 bits, so the borrow (C and X) is set
+         * whenever ea + X is nonzero, including ea + X wrapping at the
+         * operand width; Z is cleared by a nonzero result and otherwise
+         * unchanged (it is cumulative across a multi-precision chain); V is
+         * set only for ea == the sign bit with X clear. Inside a register span
+         * the flags are written through the span's live mask. */
         const char *ct = size_ctype(sz);
+        int bits = size_bits(sz);
+        uint32_t sign_mask = (bits == 32) ? 0x80000000u :
+                             (bits == 16) ? 0x8000u : 0x80u;
         emit_ea_load_ex(f, instr, instr->src_ea, sz, &er, tmp, src_expr, 1);
         char res[64];
         snprintf(res, sizeof(res), "_%06Xr", addr);
         fprintf(f,
             "  { uint32_t _x = (g_cpu.SR >> 4) & 1u;\n"
-            "    %s %s = (%s)(0 - (%s)(%s) - (%s)_x);\n",
-            ct, res, ct, ct, src_expr, ct);
-        emit_flags_sub(f, "0", src_expr, res, sz);
+            "    int _zold = (g_cpu.SR >> 2) & 1;\n"
+            "    uint64_t _subtrahend = (uint64_t)(%s)(%s) + (uint64_t)_x;\n"
+            "    %s %s = (%s)(0u - _subtrahend);\n",
+            ct, src_expr, ct, res, ct);
+        if (s_span_flags) {
+            unsigned mask = s_span_live_flags & 31u;
+            if (mask)
+                fprintf(f,
+                    "    { unsigned _nf = ((!%s && _zold) ? 4u : 0u) | ((%s >> %d) ? 8u : 0u) |\n"
+                    "                     (_subtrahend ? 17u : 0u) |\n"
+                    "                     (((%s)(%s) == (%s)0x%08Xu && !_x) ? 2u : 0u);\n"
+                    "      g_cpu.SR = (uint16_t)((g_cpu.SR & ~%uu) | (_nf & %uu)); }\n",
+                    res, res, bits - 1,
+                    ct, src_expr, ct, sign_mask,
+                    mask, mask);
+        } else {
+            fprintf(f,
+                "    g_cpu.SR &= ~(0x1Fu);\n"
+                "    if (!%s && _zold)                         g_cpu.SR |= %s;\n"
+                "    if (%s >> %d)                             g_cpu.SR |= %s;\n"
+                "    if (_subtrahend != 0)                     { g_cpu.SR |= %s; g_cpu.SR |= %s; }\n"
+                "    if ((%s)(%s) == (%s)0x%08Xu && !_x) g_cpu.SR |= %s;\n",
+                res, SR_Z,
+                res, bits - 1, SR_N,
+                SR_C, SR_X,
+                ct, src_expr, ct, sign_mask, SR_V);
+        }
         ExtReader er2; er_init(&er2, instr);
         emit_ea_store_ex(f, instr, instr->src_ea, sz, &er2, res, 1);
         fprintf(f, "  }\n");
