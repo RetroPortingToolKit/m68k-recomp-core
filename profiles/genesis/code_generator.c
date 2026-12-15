@@ -84,6 +84,11 @@ typedef struct {
     int       cap;
 } AddrSet;
 
+/* Cartridge-mode RTR own-slot return (see MN_RTR): the entries whose body
+ * contains an RTR, and how many static calls pass them the call token. */
+static AddrSet s_rtr_entries;
+static int s_rtr_token_calls = 0;
+
 static void addrset_init(AddrSet *s) {
     s->addrs = NULL; s->count = 0; s->cap = 0;
 }
@@ -2184,34 +2189,19 @@ static void emit_mem_shift(FILE *f, const M68KInstr *instr,
 
 static unsigned step_operand_cost(unsigned ea,bool is_long);
 
-/* Cartridge-mode subroutine return, shared by RTS and RTR: stack-skip
- * propagation, cycle accounting for `instr`, return. The caller's JSR/BSR
- * pops the return slot. */
-static void emit_rts_epilogue(FILE *f, const GenesisRom *rom, const M68KInstr *instr,
-                              int has_sp_adjust, uint32_t func_addr)
+/* A static JSR/BSR to a function whose body contains an RTR passes the call
+ * token: the address of the return slot it just pushed and the return
+ * address it pushed there. The callee's first line takes it, before any
+ * hook or guest bus access can run other generated code, and resets the
+ * slot to 1, which no even A7 matches. Returns whether it was emitted. */
+static bool emit_rtr_call_token(FILE *f, uint32_t target, uint32_t ret_addr)
 {
-    if (has_sp_adjust
-            && (s_func_explicit_sp_skip
-                || m68k_return_capture_has_capturing_exit(rom, func_addr))) {
-        fprintf(f, "  if (_sp_popped >= 4) { g_rte_pending = _sp_popped / 4; _sp_popped = 0; }\n");
-        fprintf(f, "  else if (g_split_sp_popped >= 4) { g_rte_pending = g_split_sp_popped / 4; g_split_sp_popped = 0; }\n");
-    } else {
-        fprintf(f, "  if (g_split_sp_popped >= 4) { g_rte_pending = g_split_sp_popped / 4; g_split_sp_popped = 0; }\n");
-    }
-    emit_cycle_accounting(f, "  ", estimate_cycles(instr));
-    fprintf(f, "  return;\n");
-}
-
-/* MOVE SR/CCR through -(SP) or (SP)+ moves A7 by one word. Count it in
- * _sp_popped like MOVE does, so it balances the RTR CCR-word pop. */
-static void emit_sr_word_stack_delta(FILE *f, const M68KInstr *instr, int has_sp_adjust)
-{
-    if (!has_sp_adjust || s_module)
-        return;
-    if (instr->src_ea == ((EA_An_PRE << 3) | 7))
-        fprintf(f, "  _sp_popped -= 2; /* SR/CCR word -(SP) */\n");
-    else if (instr->src_ea == ((EA_An_POST << 3) | 7))
-        fprintf(f, "  _sp_popped += 2; /* SR/CCR word (SP)+ */\n");
+    if (s_module || !addrset_contains(&s_rtr_entries, target & 0xFFFFFFu))
+        return false;
+    fprintf(f, "    g_rtr_call_slot = g_cpu.A[7]; g_rtr_call_ret = 0x%06Xu; /* RTR call token */\n",
+            ret_addr & 0xFFFFFFu);
+    s_rtr_token_calls++;
+    return true;
 }
 
 static void emit_instr(FILE *f, const GenesisRom *rom,
@@ -2289,7 +2279,16 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
             *skip_until_label = true;
             break;
         }
-        emit_rts_epilogue(f, rom, instr, *has_sp_adjust, func_addr);
+        if (*has_sp_adjust
+                && (s_func_explicit_sp_skip
+                    || m68k_return_capture_has_capturing_exit(rom, func_addr))) {
+            fprintf(f, "  if (_sp_popped >= 4) { g_rte_pending = _sp_popped / 4; _sp_popped = 0; }\n");
+            fprintf(f, "  else if (g_split_sp_popped >= 4) { g_rte_pending = g_split_sp_popped / 4; g_split_sp_popped = 0; }\n");
+        } else {
+            fprintf(f, "  if (g_split_sp_popped >= 4) { g_rte_pending = g_split_sp_popped / 4; g_split_sp_popped = 0; }\n");
+        }
+        emit_cycle_accounting(f, "  ", estimate_cycles(instr));
+        fprintf(f, "  return;\n");
         *skip_until_label = true;
         break;
 
@@ -2408,7 +2407,6 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
                 fprintf(f, "    uint32_t _trap_sp0 = g_cpu.A[7];\n");
             fprintf(f, "    g_cpu.A[7] -= 4; m68k_write32(g_cpu.A[7], 0x%06Xu); /* push PC */\n",
                     instr->addr + instr->byte_length);
-            fprintf(f, "    uint32_t _trap_pc_sp = g_cpu.A[7];\n");
             fprintf(f, "    g_cpu.A[7] -= 2; m68k_write16(g_cpu.A[7], _trap_sr); /* push SR */\n");
             fprintf(f, "    g_cpu.SR = (uint16_t)((_trap_sr | 0x2000u) & 0x7FFFu); /* S=1, T=0 */\n");
             fprintf(f, "    int _saved_split_sp_popped = g_split_sp_popped; g_split_sp_popped = 0;\n");
@@ -2513,23 +2511,45 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
 
     /* ------------------------------------------------------------------ */
     case MN_RTR:
-        /* RTR pops the CCR (low byte of the pushed word), then the PC. */
+        /* Pop CCR (low byte of pushed word) then PC, like RTE but only
+         * the user-visible CCR bits get restored. Mirrors the RTE
+         * propagation idiom so unwind reaches the original caller. */
         fprintf(f, "  { uint16_t _ccrw = (uint16_t)m68k_read16(g_cpu.A[7]); g_cpu.A[7] += 2;\n");
         fprintf(f, "    g_cpu.SR = (uint16_t)((g_cpu.SR & 0xFF00u) | (_ccrw & 0x00FFu)); }\n");
-        if (*has_sp_adjust && !s_module)
-            fprintf(f, "  _sp_popped += 2; /* RTR CCR word */\n");
-        if (s_module) {
+        if (!s_module) {
+            /* RTR pops the CCR word, then the PC (M68000 PRM, RTR). The PC is
+             * read once, for both paths below. When this function was entered
+             * by a static JSR/BSR (it holds a call token), A7 is back on that
+             * entry and the PC is the return address that JSR/BSR pushed, the
+             * RTR returns to the caller's continuation: a plain return. Return
+             * as RTS does: the caller's wrapper pops the slot and continues,
+             * with no unwind. A7 and PC hold the popped values across the
+             * cycle check; afterwards PC is put back, as after an RTS (only an
+             * RTE leaves a new PC behind, which TRAP-return detection relies
+             * on). Every other RTR (a skip, an exception frame, a tail-call or
+             * pointer entry, a replaced return address) runs the unwind
+             * below, unchanged. */
+            fprintf(f, "  { const uint32_t _rtr_pc0 = g_cpu.PC;\n");
+            fprintf(f, "    g_cpu.PC = m68k_read32(g_cpu.A[7]); /* RTR: PC, read once */\n");
+            /* The whole popped long must equal the value the JSR/BSR pushed:
+             * any rewrite of the slot, even of its high byte alone, takes the
+             * unwind, as on main. */
+            fprintf(f, "    if (_rtr_entry_ret != 1u && g_cpu.A[7] == _rtr_entry_sp\n");
+            fprintf(f, "        && g_cpu.PC == _rtr_entry_ret) {\n");
+            fprintf(f, "      g_cpu.A[7] += 4; /* RTR: pop PC */\n");
+            emit_cycle_accounting(f, "      ", estimate_cycles(instr));
+            fprintf(f, "      g_cpu.A[7] -= 4; /* the JSR/BSR wrapper pops the slot */\n");
+            fprintf(f, "      g_cpu.PC = _rtr_pc0;\n");
+            fprintf(f, "      return; } } /* RTR: own slot */\n");
+            fprintf(f, "  g_cpu.A[7] += 4;\n");
+        } else {
             fprintf(f, "  g_cpu.PC = m68k_read32(g_cpu.A[7]); g_cpu.A[7] += 4;\n");
-            emit_cycle_accounting(f, "  ", estimate_cycles(instr));
-            fprintf(f, "  GEN_MODULE_RESUME(); return; /* RTR */\n");
-            *skip_until_label = true;
-            break;
         }
-        /* Cartridge mode: after the CCR pop, RTR returns to the caller
-         * exactly as RTS does (`move.w sr,-(sp)` ... `rtr`). The caller's
-         * JSR/BSR pops the PC; g_rte_pending would make the caller return
-         * as well, skipping the rest of its body. */
-        emit_rts_epilogue(f, rom, instr, *has_sp_adjust, func_addr);
+        emit_cycle_accounting(f, "  ", estimate_cycles(instr));
+        if (s_module)
+            fprintf(f, "  GEN_MODULE_RESUME(); return; /* RTR */\n");
+        else
+        fprintf(f, "  g_rte_pending = 1; return; /* RTR */\n");
         *skip_until_label = true;
         break;
 
@@ -2604,10 +2624,13 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
             if (s_module)
                 emit_cycle_accounting(f, "  ", estimate_cycles(instr));
             fprintf(f, "  { int _saved_split_sp_popped = g_split_sp_popped; g_split_sp_popped = 0;\n");
+            bool rtr_token = emit_rtr_call_token(f, instr->target_addr, ret_addr);
             if (func_is_native_rom(rom,instr->target_addr))
                 fprintf(f, "    RECOMP_CALL_NATIVE(%s%06X);\n", s_fn, instr->target_addr);
             else
                 fprintf(f, "    recomp_call_addr(0x%06Xu);\n", instr->target_addr);
+            if (rtr_token)
+                fprintf(f, "    g_rtr_call_slot = 1u;\n");
             fprintf(f, "    g_split_sp_popped = _saved_split_sp_popped;\n");
             fprintf(f, "  }\n");
             fprintf(f, "  g_rte_pending = 0; /* callee captured our return; handled here */\n");
@@ -2631,11 +2654,14 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
 
         if (instr->has_target) {
             fprintf(f, "  { int _saved_split_sp_popped = g_split_sp_popped; g_split_sp_popped = 0;\n");
+            bool rtr_token = emit_rtr_call_token(f, bsr_target, ret_addr);
             if (func_is_native_rom(rom,bsr_target))
                 fprintf(f, "    RECOMP_CALL_NATIVE(%s%06X);\n", s_fn, bsr_target);
             else
                 fprintf(f, "    recomp_call_addr(0x%06Xu); /* JSR target not in func table */\n",
                         bsr_target);
+            if (rtr_token)
+                fprintf(f, "    g_rtr_call_slot = 1u;\n");
             fprintf(f, "    g_split_sp_popped = _saved_split_sp_popped;\n");
             fprintf(f, "  }\n");
         } else if (mode == 2 || mode == 5 || mode == 6 ||
@@ -4129,7 +4155,6 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
         } else {
             emit_ea_store(f, instr, instr->src_ea, M68K_SIZE_W, &er, "g_cpu.SR");
         }
-        emit_sr_word_stack_delta(f, instr, *has_sp_adjust);
         break;
     }
 
@@ -4149,7 +4174,6 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
             emit_ea_store(f, instr, instr->src_ea, M68K_SIZE_W, &er,
                           "(uint16_t)(g_cpu.SR & 0x001Fu)");
         }
-        emit_sr_word_stack_delta(f, instr, *has_sp_adjust);
         break;
     }
 
@@ -5560,6 +5584,44 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
         if (group_count > 1 || s_module)
             fprintf(f_header, "void %sbody_%06X(uint32_t _entry);\n", s_fn, all_funcs.addrs[i]);
     }
+    /* Entries whose body contains an RTR (cartridge mode): their static
+     * callers pass the RTR call token. An alias entry shares its host's body,
+     * so it is listed when the host body has an RTR. */
+    addrset_free(&s_rtr_entries);
+    addrset_init(&s_rtr_entries);
+    s_rtr_token_calls = 0;
+    int rtr_bodies = 0;
+    if (!s_module) {
+        for (int i = 0; i < all_funcs.count; i++) {
+            if (entry_owners[i] != all_funcs.addrs[i])
+                continue;
+            AddrSet ins_set, lab_set;
+            addrset_init(&ins_set);
+            addrset_init(&lab_set);
+            scan_function(rom, all_funcs.addrs[i], &ins_set, &lab_set,
+                          hard_boundaries.addrs, hard_boundaries.count,
+                          all_funcs.addrs, all_funcs.count, NULL,
+                          cfg ? cfg->extra_seeds : NULL,
+                          cfg ? cfg->extra_seed_count : 0, cfg);
+            for (int j = 0; j < ins_set.count; j++) {
+                M68KInstr in;
+                if (m68k_decode(rom, ins_set.addrs[j], &in) && in.mnemonic == MN_RTR) {
+                    rtr_bodies++;
+                    for (int a = 0; a < all_funcs.count; a++)
+                        if (entry_owners[a] == all_funcs.addrs[i])
+                            addrset_insert(&s_rtr_entries, all_funcs.addrs[a]);
+                    break;
+                }
+            }
+            addrset_free(&ins_set);
+            addrset_free(&lab_set);
+        }
+        if (rtr_bodies) {
+            fprintf(f_header, "extern uint32_t g_rtr_call_slot, g_rtr_call_ret; /* RTR call token */\n\n");
+            fprintf(f_parts[0], "uint32_t g_rtr_call_slot = 1u, g_rtr_call_ret = 1u; /* RTR call token: JSR slot and return address, 1 = none */\n\n");
+        }
+    }
+
     fprintf(f_header, "\n");
     fclose(f_header);
     f_header = NULL;
@@ -5697,6 +5759,20 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
             }
             module_extent_set(func_addr, begin, end);
             fprintf(f_func, "  GEN_MODULE_ENTER(%d, _entry);\n", module_body);
+        }
+        if (!s_module) {
+            for (int j = 0; j < instrs.count; j++) {
+                M68KInstr pre;
+                if (m68k_decode(rom, instrs.addrs[j], &pre) && pre.mnemonic == MN_RTR) {
+                    /* Take the RTR call token (see emit_rtr_call_token) first,
+                     * before the debug hook below can run other code. 1 is
+                     * never a return address. */
+                    fprintf(f_func, "  const uint32_t _rtr_entry_sp = g_cpu.A[7];\n");
+                    fprintf(f_func, "  const uint32_t _rtr_entry_ret = g_rtr_call_slot == _rtr_entry_sp ? g_rtr_call_ret : 1u;\n");
+                    fprintf(f_func, "  g_rtr_call_slot = 1u;\n");
+                    break;
+                }
+            }
         }
         if (s_reverse_debug) {
             if (shared_body) {
@@ -6065,6 +6141,10 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
         addrset_free(&instrs);
         addrset_free(&labels);
     }
+
+    if (!s_module && rtr_bodies)
+        printf("[Codegen] RTR own-slot return: %d function bodies with RTR, %d static call sites pass the call token\n",
+               rtr_bodies, s_rtr_token_calls);
 
     /* Keep complete bodies and alias groups intact. Native callgraph clusters
      * expose same-TU direct edges to the ordinary portable compiler. The old
