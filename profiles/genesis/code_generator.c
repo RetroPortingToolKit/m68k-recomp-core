@@ -2657,7 +2657,10 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
         if (*has_sp_adjust)
             fprintf(f, "      g_split_sp_popped += _sp_popped; _sp_popped = 0;\n");
         emit_cycle_accounting(f, "      ", estimate_cycles(instr));
-        fprintf(f, "      recomp_tail_call(_jsr_ret_%06X); return; }\n", addr);
+        /* Local change: genesis_continue_after_call runs code inside a routine
+         * (Devil Crash MD's $9BCA, after its inline text) in the interpreter;
+         * a function entry stays a tail call. */
+        fprintf(f, "      genesis_continue_after_call(_jsr_ret_%06X); return; }\n", addr);
         fprintf(f, "  }\n");
         fprintf(f,
                 "  if (g_cpu.A[7] != (uint32_t)(_jsr_slot_sp_%06X + 4u))\n"
@@ -3114,7 +3117,7 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
                     addr, ret_addr, addr);
             fprintf(f, "      g_cpu.A[7] += 4;\n");
             fprintf(f, "      g_split_sp_popped += _sp_popped; _sp_popped = 0;\n");
-            fprintf(f, "      recomp_tail_call(_jsr_ret_%06X); return; }\n", addr);
+            fprintf(f, "      genesis_continue_after_call(_jsr_ret_%06X); return; }\n", addr);   /* Local change */
             fprintf(f, "  }\n");
             fprintf(f, "  if (g_cpu.A[7] != (uint32_t)(_jsr_slot_sp_%06X + 4u))\n"
                        "    g_cpu.A[7] += 4; /* normal return pop */\n", addr);
