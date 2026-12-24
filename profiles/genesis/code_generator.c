@@ -410,6 +410,12 @@ static const char *s_dump_functions_path = NULL;
 static const char *s_fn = "func_";
 static char s_fn_buffer[96];
 static bool s_module = false;
+/* Step and span output is being emitted (it reuses emit_instr). */
+static bool s_step_output = false;
+/* Cartridge functions run on the Genesis runner, whose glue.c supplies the
+ * guest-stack and exception helpers. Module and step programs also run on the
+ * Sega CD, 32X and Saturn runtimes, which have their own. */
+static bool cartridge_output(void) { return !s_module && !s_step_output; }
 static uint32_t s_module_base = 0, s_module_size = 0;
 static int s_part_count = GENESIS_SPLIT_PART_COUNT;
 static const char *s_module_code_map;
@@ -1196,6 +1202,7 @@ static void emit_cycle_accounting_at(FILE *f, const char *indent, int cycles,
 {
     if (cycles < 0)
         return;
+    if (!cartridge_output()) { emit_cycle_accounting(f, indent, cycles); return; }
     fprintf(f, "%sg_native_insn_count++; g_cycle_accumulator += %d;"
                " g_audio_cycle_counter += %d;"
                " if (g_cycle_accumulator >= g_vblank_threshold)"
@@ -1716,9 +1723,14 @@ static void scan_function(const GenesisRom *rom, uint32_t start_addr,
             case MN_RTR:
             case MN_ILLEGAL:
                 goto next_work; /* terminate this path */
-            /* STOP is not a terminator: after the waking interrupt's RTE the
-             * 68K resumes at the next instruction (genesis_stop_until_interrupt
-             * returns there), so the following bytes stay on this path. */
+
+            /* In a cartridge STOP is not a terminator: after the waking
+             * interrupt's RTE the 68K resumes at the next instruction
+             * (genesis_stop_until_interrupt returns there). A module leaves
+             * through GEN_MODULE_STOP and resumes at a separate entry. */
+            case MN_STOP:
+                if (!cartridge_output()) goto next_work;
+                break;
 
             case MN_BRA:
                 if (instr.has_target && instr.target_addr != pc)
@@ -2259,6 +2271,7 @@ static bool emit_rtr_call_token(FILE *f, uint32_t target, uint32_t ret_addr)
  * moves A7 by two. */
 static int generic_stack_delta(const M68KInstr *ins)
 {
+    if (!cartridge_output()) return 0;
     switch (ins->mnemonic) {
     case MN_CLR: case MN_NEG: case MN_NEGX: case MN_NOT: case MN_TST:
     case MN_TAS: case MN_Scc: case MN_NBCD: case MN_MOVE_SR: case MN_MOVE_CCR:
@@ -2287,7 +2300,7 @@ static int ea_uses_a7(int ea)
 static bool pea_call_idiom(const GenesisRom *rom, const M68KInstr *instr,
                            const AddrSet *instrs, uint32_t *ret_addr,
                            M68KInstr *nx) {
-    if (instr->mnemonic != MN_PEA || ((instr->src_ea >> 3) & 7) != 7 ||
+    if (!cartridge_output() || instr->mnemonic != MN_PEA || ((instr->src_ea >> 3) & 7) != 7 ||
         (instr->src_ea & 7) != 2 || instr->word_count < 2)
         return false;
     *ret_addr = (uint32_t)(instr->addr + 2 + (int32_t)(int16_t)instr->words[1]) & 0xFFFFFFu;
@@ -2476,20 +2489,161 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
         break;
 
     /* ------------------------------------------------------------------ */
-    case MN_TRAP:
-        /* Local change: TRAP #N (vectors 0x20..0x2F) as a runtime exception.
-         * m68k_trap_exception (runner/glue.c) pushes the frame, runs the
-         * vector's handler to its RTE and returns 0 when execution resumes at
-         * the next instruction (continue inline); 1 means the handler returned
-         * elsewhere and a tail call to that PC is already scheduled. Handlers
-         * may return past inline parameters: Landstalker's TRAP #0 reads the
-         * word after the TRAP and returns after it ($0399DC), so continuing
-         * inline at the next word ran that parameter as code. */
-        emit_cycle_accounting(f, "  ", estimate_cycles(instr));
-        fprintf(f, "  if (m68k_trap_exception(0x%02Xu, 0x%06Xu)) return;\n",
-                0x20u + (unsigned)(instr->imm32 & 0xF),
-                (unsigned)((instr->addr + instr->byte_length) & 0xFFFFFFu));
+    case MN_TRAP: {
+        /* TRAP #N (vectors 0x20..0x2F). Games such as Phantasy Star IV use
+         * TRAPs as subroutine calls: the handler is ordinary ROM code that
+         * RTEs back to the next instruction. Model it as a call, like
+         * JSR/BSR: build the 68000 exception frame (PC, then SR; SR ends at
+         * the lower address), set S and clear T (the I mask is unchanged),
+         * call the handler, then consume the RTE signal its RTE raises and
+         * continue inline. The handler's generated RTE pops this frame and
+         * restores SR, so A7 and SR come back exactly as on hardware.
+         *
+         * Supervisor-only, like the rest of this model (RTE does not swap
+         * stacks either): Genesis games run with S=1, so A7 is the SSP.
+         *
+         * Only a discovered handler is called directly (discovery registers
+         * every ROM trap handler; see function_finder_trap_handler). The
+         * Tier-3 framed capsule cannot stand in for one: it runs to a depth-0
+         * RTS, so it would execute the handler's RTE and then the caller's
+         * own continuation. Anything else — a vector into RAM, a garbage
+         * vector, a blacklisted handler — still aborts loudly at runtime. */
+        unsigned trap_num = (unsigned)(instr->imm32 & 0xF);
+        uint32_t handler;
+        uint32_t trap_len = 0, trap_cont = 0;
+        bool trap_bad = false;
+        bool trap_skip = trap_inline_continuation(rom, s_trap_cfg, instr, &trap_len,
+                                                  &trap_cont, &trap_bad);
+        bool trap_check = s_trap_cfg && s_trap_cfg->trap_inline_count > 0;
+        if (trap_bad && !s_module) {
+            /* Only reachable at a site code_addrs_file does not list
+             * (discovery refuses a bad selector at a listed site): fail
+             * closed if it ever runs. Module mode raises the real exception
+             * (GEN_MODULE_EXCEPTION below), as without [[trap_inline]]. */
+            emit_cycle_accounting(f, "  ", estimate_cycles(instr));
+            fprintf(f, "  trap_inline_bad_selector(0x%06Xu, %uu); return;\n", addr, trap_num);
+            *skip_until_label = true;
+            break;
+        }
+        if (s_module) {
+            fprintf(f, "  GEN_MODULE_EXCEPTION(%uu, 0x%06Xu, 34u); return;\n",
+                    0x20u + trap_num, instr->addr + instr->byte_length);
+            *skip_until_label = true;
+        } else if ((trap_check || s_trap_detect) &&
+            function_finder_trap_handler(rom, trap_num, &handler) &&
+            func_is_known(handler)) {
+            /* A title that opts into [[trap_inline]] or return detection gets
+             * the checked direct call; every other TRAP is a runtime
+             * exception (below). */
+            /* Cycles are charged by the per-instruction tail after this
+             * case, as for JSR; charging here too would double-count. */
+            fprintf(f, "  { /* TRAP #%u -> $%06X", trap_num, handler);
+            if (trap_check)
+                fprintf(f, "; inline %u bytes, resume $%06X", trap_len, trap_cont);
+            fprintf(f, " */\n");
+            if (trap_check)
+                fprintf(f, "    GEN_TRAP_EXECUTED(0x%06Xu, %uu);\n", addr, trap_num);
+            fprintf(f, "    uint16_t _trap_sr = g_cpu.SR;\n");
+            if (s_trap_detect)
+                fprintf(f, "    uint32_t _trap_sp0 = g_cpu.A[7];\n");
+            fprintf(f, "    g_cpu.A[7] -= 4; m68k_write32(g_cpu.A[7], 0x%06Xu); /* push PC */\n",
+                    instr->addr + instr->byte_length);
+            fprintf(f, "    g_cpu.A[7] -= 2; m68k_write16(g_cpu.A[7], _trap_sr); /* push SR */\n");
+            fprintf(f, "    g_cpu.SR = (uint16_t)((_trap_sr | 0x2000u) & 0x7FFFu); /* S=1, T=0 */\n");
+            fprintf(f, "    int _saved_split_sp_popped = g_split_sp_popped; g_split_sp_popped = 0;\n");
+            if (s_trap_detect) {
+                /* Generated code writes g_cpu.PC only in an RTE, so poison it:
+                 * if the handler leaves without an RTE, the rte path below cannot
+                 * reuse a PC written before this call. Each TRAP site restores
+                 * the PC it found once it has decided, so a nested TRAP's RTE
+                 * does not leave a real PC behind for this one. It does not
+                 * stop other writes during the call (an interpreter-floor
+                 * capsule); the resume check catches those. Inside any TRAP
+                 * handler g_cpu.PC reads 0xFFFFFFFF until then, which crash
+                 * reports and the watchdog show (diagnostic only). */
+                fprintf(f, "    uint32_t _trap_pc_saved = g_cpu.PC;\n");
+                fprintf(f, "    g_cpu.PC = 0xFFFFFFFFu; /* poisoned: only the handler's RTE writes a real PC */\n");
+            }
+            fprintf(f, "    recomp_call_func(%s%06X);\n", s_fn, handler);
+            fprintf(f, "    g_split_sp_popped = _saved_split_sp_popped;\n");
+            if (!s_trap_detect) {
+                /* Off (no opt-in): the code this site generated before. */
+                fprintf(f, "    if (g_rte_pending) --g_rte_pending; /* consume the handler's RTE */\n");
+            } else {
+                /* Decide how the handler returned from A7 alone, BEFORE any guest
+                 * bus access: VInts are delivered only at fiber yields (bus
+                 * accesses, glue_sr_written) and the runner's VInt delivery zeroes
+                 * g_rte_pending. In this model a generated RTS never pops A7 (its
+                 * caller does), so:
+                 *   d == 0: an RTE popped the 6-byte frame. A generated RTE
+                 *           assigns g_rte_pending = 1 and writes g_cpu.PC. The
+                 *           signal is still pending if the handler itself ran
+                 *           the RTE, and already consumed if a helper it called
+                 *           dropped its own return address and ran it
+                 *           (`addq.l #4,sp; rte`): the helper's JSR wrapper
+                 *           takes the signal and returns. A PC that no RTE wrote
+                 *           (a stack-skip unwind that dropped the frame, which
+                 *           this site cannot resume faithfully) or more than one
+                 *           pending level fails closed. A skip unwind cannot
+                 *           reach d == 0 with more than one level pending:
+                 *           dropping the 6-byte frame plus k nested return slots
+                 *           sets floor((6+4k)/4) = k+1 and the k JSR wrappers
+                 *           consume k of them.
+                 *   d == 4: `addq.l #2,sp; rts` (flag-check traps): SR was
+                 *           dropped and the stacked PC is still on the stack; no
+                 *           RTE signal. Pop the PC here, as hardware's rts did.
+                 *   else:   the frame is not one this site can account for. */
+                fprintf(f, "    uint32_t _trap_d = (_trap_sp0 - g_cpu.A[7]) & 0xFFFFFFu;\n");
+                fprintf(f, "    uint32_t _trap_resume;\n");
+                fprintf(f, "    if (_trap_d == 0u) {\n");
+                fprintf(f, "      if (g_rte_pending > 1 || g_cpu.PC == 0xFFFFFFFFu) trap_frame_mismatch(0x%06Xu, _trap_sp0, g_cpu.A[7], g_rte_pending);\n",
+                        addr);
+                fprintf(f, "      g_rte_pending = 0; /* consume the handler's RTE */\n");
+                fprintf(f, "      _trap_resume = g_cpu.PC & 0xFFFFFFu;\n");
+                /* The RTE restored the stacked SR, which can lower the interrupt
+                 * mask: take a latched VInt here, as other SR-lowering
+                 * instructions do. g_rte_pending is already consumed. */
+                fprintf(f, "      glue_sr_written();\n");
+                fprintf(f, "    } else if (_trap_d == 4u && g_rte_pending == 0) {\n");
+                fprintf(f, "      _trap_resume = m68k_read32(g_cpu.A[7]) & 0xFFFFFFu; g_cpu.A[7] += 4; /* rts after dropping SR: pop PC */\n");
+                fprintf(f, "    } else {\n");
+                fprintf(f, "      trap_frame_mismatch(0x%06Xu, _trap_sp0, g_cpu.A[7], g_rte_pending);\n", addr);
+                fprintf(f, "      _trap_resume = 0u;\n");
+                fprintf(f, "    }\n");
+                fprintf(f, "    g_cpu.PC = _trap_pc_saved; /* this site's RTE PC is used up */\n");
+                if (trap_check)
+                    fprintf(f, "    if (_trap_resume != 0x%06Xu) trap_resume_mismatch(0x%06Xu, _trap_resume, 0x%06Xu);\n",
+                            trap_cont, addr, trap_cont);
+                else
+                    fprintf(f, "    (void)_trap_resume;\n");
+            }
+            fprintf(f, "  }\n");
+            if (trap_skip) {
+                /* Continue past the inline bytes, never into them. */
+                if (addrset_contains(instrs, trap_cont)) {
+                    emit_cycle_accounting(f, "  ", estimate_cycles(instr));
+                    fprintf(f, "  goto label_%06X; /* TRAP+2+%u */\n", trap_cont, trap_len);
+                } else {
+                    emit_split_tail_call(f, rom, "  ", trap_cont, *has_sp_adjust != 0,
+                                         estimate_cycles(instr));
+                }
+                *skip_until_label = true;
+            }
+        } else {
+            /* The runtime takes the exception: m68k_trap_exception pushes the
+             * frame, runs the vector's handler to its RTE and returns 0 when
+             * execution resumes at the next instruction (continue inline). 1
+             * means the handler returned elsewhere and that PC is already
+             * scheduled: Landstalker's TRAP #0 reads the word after the TRAP
+             * and returns past it ($0399DC). */
+            fprintf(f, "  if (m68k_trap_exception(0x%02Xu, 0x%06Xu)) {\n",
+                    0x20u + trap_num, (instr->addr + instr->byte_length) & 0xFFFFFFu);
+            /* The per-instruction tail charges the path that continues. */
+            emit_cycle_accounting(f, "    ", estimate_cycles(instr));
+            fprintf(f, "    return; }\n");
+        }
         break;
+    }
 
     /* ------------------------------------------------------------------ */
     case MN_TRAPV:
@@ -2544,7 +2698,7 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
         if (s_module)
             fprintf(f, "  GEN_MODULE_RESUME(); return; /* RTR */\n");
         else
-        fprintf(f, "  g_rte_pending = 1; return; /* RTR */\n");
+        fprintf(f, "  genesis_rtr_signal(); return; /* RTR */\n");
         *skip_until_label = true;
         break;
 
@@ -3146,7 +3300,7 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
             if (src_ea == ((EA_An_POST << 3) | 7))
                 fprintf(f, "  _sp_popped += %d; /* MOVE (SP)+ bytes */\n", stack_bytes);
             /* Local change: a read through -(SP) moves A7 down too. */
-            if (src_ea == ((EA_An_PRE << 3) | 7))
+            if (cartridge_output() && src_ea == ((EA_An_PRE << 3) | 7))
                 fprintf(f, "  _sp_popped -= %d; /* MOVE -(SP) read bytes */\n", stack_bytes);
             if (dst_ea == ((EA_An_PRE << 3) | 7))
                 fprintf(f, "  _sp_popped -= %d; /* MOVE -(SP) bytes */\n", stack_bytes);
@@ -3160,7 +3314,7 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
         int areg = instr->reg;
         emit_ea_load(f, instr, instr->src_ea, sz, &er, tmp, src_expr);
         /* Local change: keep the old A7 for genesis_sp_reload_from. */
-        const int sp_reload = areg == 7 && !ea_uses_a7(instr->src_ea);
+        const int sp_reload = cartridge_output() && areg == 7 && !ea_uses_a7(instr->src_ea);
         if (sp_reload)
             fprintf(f, "  { const uint32_t _sp_prev = g_cpu.A[7];\n");
         if (sz == M68K_SIZE_W) {
@@ -3181,7 +3335,7 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
     /* ------------------------------------------------------------------ */
     case MN_LEA: {
         int areg = instr->reg;
-        const int sp_reload = areg == 7 && !ea_uses_a7(instr->src_ea);
+        const int sp_reload = cartridge_output() && areg == 7 && !ea_uses_a7(instr->src_ea);
         emit_ea_addr(f, instr, instr->src_ea, &er, addr_expr);
         if (sp_reload)
             fprintf(f, "  { const uint32_t _sp_prev = g_cpu.A[7];\n");
@@ -4413,8 +4567,9 @@ static void emit_instr(FILE *f, const GenesisRom *rom,
          * read-modify-write to memory does not complete, so only a data
          * register gets bit 7. Gargoyles returns its damage result with
          * TAS on two RAM flags; writing them back killed the player on the
-         * first hit. */
-        if (((instr->src_ea >> 3) & 7) == 0) {
+         * first hit. Cartridge code only: step and module programs also run on
+         * the Sega CD sub-CPU and the Saturn sound CPU, whose RAM takes it. */
+        if (!cartridge_output() || ((instr->src_ea >> 3) & 7) == 0) {
             ExtReader er2; er_init(&er2, instr);
             char set_expr[64];
             snprintf(set_expr, sizeof(set_expr), "_tasv | 0x80u");
@@ -4863,7 +5018,9 @@ bool codegen_emit_step_semantics(FILE *f, const GenesisRom *rom,
     AddrSet instructions = {0};
     bool skip = false;
     int stack_accounting = 0;
+    s_step_output = true;
     emit_instr(f, rom, ins, &instructions, &skip, &stack_accounting, "<step>", ins->addr, false);
+    s_step_output = false;
     s_ws_sites = saved_sites; s_ws_site_count = saved_count;
     s_reverse_debug = saved_reverse;
     s_diag_func_name = saved_name; s_diag_func_addr = saved_addr; s_diag_instr = saved_ins;
@@ -4961,7 +5118,9 @@ static bool emit_step_control(FILE *f,const GenesisRom *rom,const M68KInstr *ins
         /* Nominal nonzero costs; data-dependent divide timing still needs
          * qualification. Zero division enters the real vector-five frame. */
         fprintf(f,"  ctx->charge=%u;\n",(ins->mnemonic==MN_DIVU?140u:158u)+step_operand_cost((unsigned)ins->src_ea,false));
+        s_step_output = true;
         emit_instr(f,rom,ins,&instructions,&skip,&stack_accounting,"<step>",ins->addr,true);
+        s_step_output = false;
         addrset_free(&instructions);return !skip;
     }
     case MN_CHK: {
@@ -5651,7 +5810,7 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
         s_forced_alias_count = 0;
         AddrSet newents;
         addrset_init(&newents);
-        for (int i = 0; i < all_funcs.count; i++) {
+        for (int i = 0; cartridge_output() && i < all_funcs.count; i++) {
             AddrSet instrs, labels;
             addrset_init(&instrs);
             addrset_init(&labels);
@@ -6013,7 +6172,8 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
                  * MOVE.L -(SP),D0 re-taking a return address the routine
                  * popped earlier (The Revenge of Shinobi's sound driver at
                  * $078C4A), which undoes a skip-return. */
-                if ((pre.mnemonic == MN_MOVE || pre.mnemonic == MN_MOVEA)
+                if (cartridge_output() &&
+                        (pre.mnemonic == MN_MOVE || pre.mnemonic == MN_MOVEA)
                         && pre.src_ea == ((EA_An_PRE << 3) | 7)) {
                     has_sp_adjust = 1;
                     break;
@@ -6294,6 +6454,7 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
                 bool is_terminator = (last_instr.mnemonic == MN_RTS     ||
                                       last_instr.mnemonic == MN_RTE     ||
                                       last_instr.mnemonic == MN_RTR     ||
+                                      (last_instr.mnemonic == MN_STOP && !cartridge_output()) ||
                                       last_instr.mnemonic == MN_ILLEGAL ||
                                       last_instr.mnemonic == MN_JMP     ||
                                       last_instr.mnemonic == MN_BRA);
