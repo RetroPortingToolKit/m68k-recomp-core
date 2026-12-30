@@ -2095,7 +2095,7 @@ static FILE *cycle_diag_file(void)
         const char *path = getenv("GENESIS_CYCLE_DIAG");
         g_cycle_diag_init = 1;
         if (path && *path) {
-            g_cycle_diag_f = m68k_fopen(path, "w");
+            g_cycle_diag_f = m68k_fopen(path, "wb");
             if (g_cycle_diag_f)
                 fprintf(g_cycle_diag_f, "addr,opcode,mnemonic,size,cost\n");
         }
@@ -5649,8 +5649,8 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
 
     char header_path[1024];
     snprintf(header_path, sizeof(header_path), "%s/%s_decls.h", out_dir, prefix);
-    FILE *f_header   = m68k_fopen(header_path, "w");
-    FILE *f_dispatch = m68k_fopen(out_dispatch_path, "w");
+    FILE *f_header   = m68k_fopen(header_path, "wb");
+    FILE *f_dispatch = m68k_fopen(out_dispatch_path, "wb");
 
     if (!f_header) {
         fprintf(stderr, "codegen: cannot open %s\n", header_path);
@@ -5669,7 +5669,7 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
     for (int k = 0; k < s_part_count; k++) {
         snprintf(part_path[k], sizeof(part_path[k]), "%s/%s_part%02d.c",
                  out_dir, prefix, k);
-        f_parts[k] = m68k_fopen(part_path[k], "w");
+        f_parts[k] = m68k_fopen(part_path[k], "wb");
         if (!f_parts[k]) {
             fprintf(stderr, "codegen: cannot open %s\n", part_path[k]);
             parts_ok = false;
@@ -5877,7 +5877,7 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
     }
 
     if (s_dump_functions_path) {
-        FILE *df = m68k_fopen(s_dump_functions_path, "w");
+        FILE *df = m68k_fopen(s_dump_functions_path, "wb");
         if (df) {
             fprintf(df, "# Final function-entry set (post-boundary-split). "
                         "%d entries. One hex address per line.\n", all_funcs.count);
@@ -6583,7 +6583,7 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
         if (s_module_code_map) {
             /* Release audit: every compiled instruction's original bytes,
              * image-relative, in the shared decoded-instruction format. */
-            FILE *map = m68k_fopen(s_module_code_map, "w");
+            FILE *map = m68k_fopen(s_module_code_map, "wb");
             if (!map) { fprintf(stderr, "codegen: cannot open %s\n", s_module_code_map); return false; }
             fprintf(map, "# Genesis decoded instruction bytes v1; original_size=%u\n", s_module_size);
             for (int i = 0; i < resume_count; i++) {
@@ -6896,7 +6896,7 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
             }
         }
 
-        FILE *fa = m68k_fopen(audit_path, "w");
+        FILE *fa = m68k_fopen(audit_path, "wb");
         if (fa) {
             fprintf(fa, "# JMP-table dispatch audit\n");
             fprintf(fa, "# total sites: %d\n", s_jmp_audit_count);
