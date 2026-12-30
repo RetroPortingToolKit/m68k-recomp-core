@@ -89,6 +89,14 @@ typedef struct {
 static AddrSet s_rtr_entries;
 static int s_rtr_token_calls = 0;
 
+/* Cartridge-mode entries inside the image whose first instruction does not
+ * validate, so their body is empty. They are left out of the dispatch table:
+ * the body tail-calls its own address, and the dispatcher's miss path runs it.
+ * Entries outside the image (promoted RAM targets) are unchanged: RAM
+ * trampoline and stub resolution runs before the table. */
+static AddrSet s_empty_entries;
+static int s_fallthrough_exits = 0;   /* exits this change adds: every mid-body one, and end-of-body ones to an address that is not a known entry */
+
 static void addrset_init(AddrSet *s) {
     s->addrs = NULL; s->count = 0; s->cap = 0;
 }
@@ -5615,6 +5623,34 @@ static void part_buf_reset(void) {
     s_part_buf_cap = 0;
 }
 
+/* Whether execution can continue at the next sequential address after this
+ * instruction: not after a hard terminator (RTS/RTE/RTR/ILLEGAL/JMP/BRA, and
+ * STOP outside a cartridge). */
+static bool codegen_falls_through(const GenesisRom *rom, const M68KInstr *in) {
+    switch (in->mnemonic) {
+    case MN_RTS: case MN_RTE: case MN_RTR: case MN_ILLEGAL: case MN_JMP: case MN_BRA:
+        return false;
+    case MN_STOP:
+        return cartridge_output();
+    default:
+        break;
+    }
+    /* A TRAP with [[trap_inline]] bytes jumps to TRAP+2+len (or aborts on a
+     * bad selector); it never falls into its data. */
+    if (in->mnemonic == MN_TRAP) {
+        uint32_t cont; bool bad;
+        if (trap_inline_continuation(rom, s_trap_cfg, in, NULL, &cont, &bad) || bad)
+            return false;
+    }
+    /* A jsr/bsr whose callee unconditionally pops our return address
+     * (Obj_WaitOffscreen idiom) is emitted as a non-returning tail transfer,
+     * so it does NOT fall through to the next instruction. */
+    if (!s_module && m68k_is_call(in) && in->has_target &&
+        function_finder_pops_return_unconditionally(rom, in->target_addr))
+        return false;
+    return true;
+}
+
 static void codegen_close_all(FILE *f_header, FILE **f_parts, int n_parts,
                               FILE *f_dispatch) {
     if (f_header) fclose(f_header);
@@ -5933,6 +5969,9 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
     addrset_free(&s_rtr_entries);
     addrset_init(&s_rtr_entries);
     s_rtr_token_calls = 0;
+    addrset_free(&s_empty_entries);
+    addrset_init(&s_empty_entries);
+    s_fallthrough_exits = 0;
     int rtr_bodies = 0;
     if (!s_module) {
         for (int i = 0; i < all_funcs.count; i++) {
@@ -6435,6 +6474,16 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
                     fprintf(f_func, "  goto label_%06X;\n", next_pc);
                 } else
                     fprintf(f_func, "  GEN_MODULE_CONTINUE(0x%06Xu); /* not in this body */\n", next_pc);
+            } else if (!s_module && !skip_until_label && j + 1 < instrs.count &&
+                       !addrset_contains(&instrs, next_pc) &&
+                       codegen_falls_through(rom, &instr)) {
+                /* The scan stopped at next_pc (an instruction that does not
+                 * validate, or a decode failure), but this instruction can
+                 * still fall through to it. Leave through the dispatcher
+                 * rather than run on into the next emitted instruction. */
+                emit_split_tail_call(f_func, rom, "  ", next_pc, has_sp_adjust != 0, -1);
+                skip_until_label = true;
+                s_fallthrough_exits++;
             }
         }
 
@@ -6450,46 +6499,35 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
         if (instrs.count > 0) {
             uint32_t last_pc = instrs.addrs[instrs.count - 1];
             M68KInstr last_instr;
-            if (m68k_decode(rom, last_pc, &last_instr)) {
-                bool is_terminator = (last_instr.mnemonic == MN_RTS     ||
-                                      last_instr.mnemonic == MN_RTE     ||
-                                      last_instr.mnemonic == MN_RTR     ||
-                                      (last_instr.mnemonic == MN_STOP && !cartridge_output()) ||
-                                      last_instr.mnemonic == MN_ILLEGAL ||
-                                      last_instr.mnemonic == MN_JMP     ||
-                                      last_instr.mnemonic == MN_BRA);
-                /* A jsr/bsr whose callee unconditionally pops our return
-                 * address (Obj_WaitOffscreen idiom) is emitted as a
-                 * non-returning tail transfer above, so it does NOT fall
-                 * through to the next instruction — treat it as a terminator
-                 * here to suppress the boundary tail call. */
-                /* A TRAP with [[trap_inline]] bytes jumps to TRAP+2+len (or
-                 * aborts on a bad selector); it never falls into its data. */
-                if (!is_terminator && last_instr.mnemonic == MN_TRAP) {
-                    uint32_t cont; bool bad;
-                    if (trap_inline_continuation(rom, s_trap_cfg, &last_instr, NULL, &cont, &bad) || bad)
-                        is_terminator = true;
-                }
-                if (!s_module && !is_terminator && m68k_is_call(&last_instr) &&
-                    last_instr.has_target &&
-                    function_finder_pops_return_unconditionally(rom, last_instr.target_addr))
-                    is_terminator = true;
-                if (!is_terminator) {
-                    uint32_t fall_through = last_pc + last_instr.byte_length;
-                    /* Only emit the tail call if fall_through is the entry
-                     * point of a known function (not just an interior address
-                     * inside another function's range). */
-                    if (fall_through != func_addr &&
-                        addrset_contains(&all_funcs, fall_through)) {
-                        emit_split_tail_call(f_func, rom,"  ", fall_through, has_sp_adjust != 0,
-                                             -1);
-                    } else if (s_module) {
-                        /* Never return to the caller without a guest RTS. */
-                        fprintf(f_func, "  GEN_MODULE_CONTINUE(0x%06Xu); /* not in this body */\n",
-                                fall_through);
-                    }
+            if (m68k_decode(rom, last_pc, &last_instr) &&
+                codegen_falls_through(rom, &last_instr)) {
+                uint32_t fall_through = last_pc + last_instr.byte_length;
+                /* Only emit the tail call if fall_through is the entry
+                 * point of a known function (not just an interior address
+                 * inside another function's range). */
+                if (fall_through != func_addr &&
+                    addrset_contains(&all_funcs, fall_through)) {
+                    emit_split_tail_call(f_func, rom,"  ", fall_through, has_sp_adjust != 0,
+                                         -1);
+                } else if (s_module) {
+                    /* Never return to the caller without a guest RTS. */
+                    fprintf(f_func, "  GEN_MODULE_CONTINUE(0x%06Xu); /* not in this body */\n",
+                            fall_through);
+                } else if (fall_through != func_addr) {
+                    /* The scan stopped at an instruction that does not
+                     * validate or decode. Returning here would act as if the
+                     * guest had run RTS: leave through the dispatcher. */
+                    emit_split_tail_call(f_func, rom,"  ", fall_through, has_sp_adjust != 0,
+                                         -1);
+                    s_fallthrough_exits++;
                 }
             }
+        } else if (!s_module && rom && func_addr < rom->rom_size) {
+            /* The entry has no valid first instruction. It is not in the
+             * dispatch table, so this reaches the dispatcher's miss path. */
+            addrset_insert(&s_empty_entries, func_addr);
+            fprintf(f_func, "  recomp_tail_call(0x%06Xu); /* no valid instruction here */\n"
+                            "  return;\n", func_addr);
         }
 
         fprintf(f_func, "}\n\n");
@@ -6515,6 +6553,9 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
         addrset_free(&labels);
     }
 
+    if (s_fallthrough_exits || s_empty_entries.count)
+        printf("[Codegen] Fall-through exits: %d to addresses outside their body, %d entries inside the image with no valid first instruction\n",
+               s_fallthrough_exits, s_empty_entries.count);
     if (!s_module && rtr_bodies)
         printf("[Codegen] RTR own-slot return: %d function bodies with RTR, %d static call sites pass the call token\n",
                rtr_bodies, s_rtr_token_calls);
@@ -6628,9 +6669,14 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
         fprintf(f_dispatch, "void func_%06X(void);\n", all_funcs.addrs[i]);
 
     fprintf(f_dispatch, "\nstatic const DispatchEntry s_dispatch_table[] = {\n");
-    for (int i = 0; i < all_funcs.count; i++)
+    int dispatch_count = 0;   /* all_funcs less the empty entries */
+    for (int i = 0; i < all_funcs.count; i++) {
+        if (addrset_contains(&s_empty_entries, all_funcs.addrs[i]))
+            continue;
         fprintf(f_dispatch, "    { 0x%06Xu, func_%06X },\n",
                 all_funcs.addrs[i], all_funcs.addrs[i]);
+        dispatch_count++;
+    }
     fprintf(f_dispatch, "    { 0u, NULL }\n};\n\n");
 
     fprintf(f_dispatch,
@@ -6644,14 +6690,14 @@ bool codegen_emit(const GenesisRom *rom, const FunctionList *funcs,
         "    return (lo < %d && s_dispatch_table[lo].addr == addr)\n"
         "         ? s_dispatch_table[lo].fn : NULL;\n"
         "}\n\n",
-        all_funcs.count, all_funcs.count);
+        dispatch_count, dispatch_count);
 
     /* Table accessors for interior-label detection in genesis_log_dispatch_miss */
-    fprintf(f_dispatch, "int game_dispatch_table_size(void) { return %d; }\n", all_funcs.count);
+    fprintf(f_dispatch, "int game_dispatch_table_size(void) { return %d; }\n", dispatch_count);
     fprintf(f_dispatch,
         "uint32_t game_dispatch_table_addr(int i) {\n"
         "    return (i >= 0 && i < %d) ? s_dispatch_table[i].addr : 0;\n"
-        "}\n\n", all_funcs.count);
+        "}\n\n", dispatch_count);
 
     /* game_hook sites, sorted, so the tier-3 interpreter can run the same
      * genesis_game_instruction_hook() callbacks as the generated code. */
