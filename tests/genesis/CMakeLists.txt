@@ -11,3 +11,16 @@ else()
     target_compile_options(m68k_return_capture_test PRIVATE -Wall -Wextra -Werror)
 endif()
 add_test(NAME m68k_return_capture COMMAND m68k_return_capture_test)
+
+add_executable(m68k_decoder_test
+    decoder_test.c
+    ../../common/m68k_decoder.c
+    ../../common/m68k_validator.c)
+target_include_directories(m68k_decoder_test PRIVATE . ../../common)
+target_compile_features(m68k_decoder_test PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(m68k_decoder_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(m68k_decoder_test PRIVATE -Wall -Wextra -Werror)
+endif()
+add_test(NAME m68k_decoder COMMAND m68k_decoder_test)

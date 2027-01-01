@@ -235,6 +235,17 @@ bool m68k_decode(const GenesisRom *rom, uint32_t addr, M68KInstr *out) {
         int dst_mode = (w0 >> 6) & 7;
         int dst_reg  = (w0 >> 9) & 7;
 
+        /* MOVEA is word or long only, and An is not a MOVE destination, so
+         * $1x4x (byte size, destination mode 001) is an illegal instruction
+         * on the MC68000. Leave it as MN_OTHER for the legality validator to
+         * flag; the exception is taken at the opcode word, with no extension
+         * words. */
+        if (size == M68K_SIZE_B && dst_mode == EA_An) {
+            out->mnemonic = MN_OTHER;
+            out->size     = M68K_SIZE_NONE;
+            break;
+        }
+
         out->src_ea = (src_mode << 3) | src_reg;
         out->dst_ea = (dst_mode << 3) | dst_reg;
         out->size   = size;

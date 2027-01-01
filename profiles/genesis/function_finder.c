@@ -1156,7 +1156,7 @@ void function_finder_run(const GenesisRom *rom, FunctionList *list,
             fprintf(stderr, "[FunctionFinder] Diagnostic output path is too long\n");
             return;
         }
-        FILE *lf = m68k_fopen(log_path, "w");
+        FILE *lf = m68k_fopen(log_path, "wb");
         if (lf) {
             fprintf(lf, "# %d PC-indexed JMP dispatch sites with no static "
                         "table coverage.\n", s_jt_unresolved);
