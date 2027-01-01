@@ -62,8 +62,9 @@ M68KValidity m68k_validate(const M68KInstr *instr,
     case MN_JSR: case MN_JMP: case MN_LEA: case MN_PEA:
         if (!ea_is_control(instr->src_ea)) return M68K_ILLEGAL_SRC_EA;
         break;
-    /* MOVEA is W or L only. The decoder produces MOVEA when MOVE.B
-     * has An destination, which is itself illegal — surface it. */
+    /* MOVEA is W or L only. The decoder returns MN_OTHER for MOVE.B
+     * with an An destination ($1x4x); keep this guard so a byte-sized
+     * MOVEA built any other way still fails closed. */
     case MN_MOVEA:
         if (instr->size == M68K_SIZE_B) return M68K_ILLEGAL_SIZE;
         break;
